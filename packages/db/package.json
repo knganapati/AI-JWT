@@ -17,15 +17,15 @@
   },
   "dependencies": {
     "@test-evals/env": "workspace:*",
-    "dotenv": "catalog:",
+    "dotenv": "^17.2.2",
     "drizzle-orm": "^0.45.1",
     "pg": "^8.17.1",
-    "zod": "catalog:"
+    "zod": "^4.1.13"
   },
   "devDependencies": {
     "@test-evals/config": "workspace:*",
     "@types/pg": "^8.16.0",
     "drizzle-kit": "^0.31.8",
-    "typescript": "catalog:"
+    "typescript": "^6"
   }
 }

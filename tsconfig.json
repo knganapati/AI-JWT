@@ -1,3 +1,13 @@
 {
-  "extends": "@test-evals/config/tsconfig.base.json"
+  "extends": "@test-evals/config/tsconfig.base.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@test-evals/db": ["./packages/db/src/index.ts"],
+      "@test-evals/db/*": ["./packages/db/src/*"],
+      "@test-evals/llm": ["./packages/llm/src/index.ts"],
+      "@test-evals/shared": ["./packages/shared/src/index.ts"],
+      "@test-evals/env/*": ["./packages/env/src/*"]
+    }
+  }
 }
