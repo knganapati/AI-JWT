@@ -1,4 +1,4 @@
-import { Extraction, Medication, Diag } from "@test-evals/shared";
+import type { Extraction, Medication, Diag } from "@test-evals/shared";
 import stringSimilarity from "string-similarity";
 
 export class EvaluationService {

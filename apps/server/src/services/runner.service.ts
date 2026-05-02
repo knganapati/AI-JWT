@@ -2,7 +2,7 @@ import { db } from "@test-evals/db";
 import { evalRuns, evalCases } from "@test-evals/db/schema/index";
 import { LLMService } from "@test-evals/llm";
 import { EvaluationService } from "./evaluate.service";
-import { PromptStrategy, Extraction } from "@test-evals/shared";
+import type { PromptStrategy, Extraction } from "@test-evals/shared";
 import fs from "fs/promises";
 import path from "path";
 import pLimit from "p-limit";
@@ -30,9 +30,22 @@ export class RunnerService {
     });
 
     // Start background processing
-    this.processRun(runId, strategy, model, datasetFilter).catch(console.error);
+    this.processRun(runId, strategy, model, datasetFilter).catch((err) => {
+      console.error(`Run ${runId} failed:`, err);
+      db.update(evalRuns).set({ status: "failed" }).where(eq(evalRuns.id, runId)).catch(console.error);
+    });
 
     return runId;
+  }
+
+  // Resume an interrupted run — only processes cases that haven't been completed yet
+  async resumeRun(runId: string, strategy: PromptStrategy, model: string, datasetFilter?: string) {
+    await db.update(evalRuns).set({ status: "running" }).where(eq(evalRuns.id, runId));
+    
+    this.processRun(runId, strategy, model, datasetFilter).catch((err) => {
+      console.error(`Resumed run ${runId} failed:`, err);
+      db.update(evalRuns).set({ status: "failed" }).where(eq(evalRuns.id, runId)).catch(console.error);
+    });
   }
 
   private async processRun(runId: string, strategy: PromptStrategy, model: string, datasetFilter?: string) {
@@ -40,38 +53,63 @@ export class RunnerService {
     const goldDir = path.join(process.cwd(), "..", "..", "data", "gold");
     
     const files = (await fs.readdir(transcriptsDir)).filter(f => f.endsWith(".txt"));
+    
+    // Concurrency: 5 in-flight at most (no naive Promise.all on all 50)
     const limit = pLimit(5);
+    const startTime = Date.now();
 
     const tasks = files.map((file) => limit(async () => {
       const caseId = file.replace(".txt", "");
       if (datasetFilter && !caseId.includes(datasetFilter)) return;
 
-      // Idempotency check
+      // Idempotency check — skip already-completed cases (supports resume)
       const existing = await db.query.evalCases.findFirst({
         where: and(eq(evalCases.runId, runId), eq(evalCases.transcriptId, caseId)),
       });
-      if (existing) return;
+      if (existing) {
+        console.log(`⏩ Skipping ${caseId} — already exists`);
+        return;
+      }
 
       const transcript = await fs.readFile(path.join(transcriptsDir, file), "utf-8");
       const goldRaw = await fs.readFile(path.join(goldDir, `${caseId}.json`), "utf-8");
       const gold = JSON.parse(goldRaw) as Extraction;
 
-      const startTime = Date.now();
+      const caseStart = Date.now();
       try {
         let result: any;
-        if (strategy === "mock" as any) {
+        if ((strategy as any) === "mock") {
           result = {
-            prediction: gold, // Perfect prediction for mock
+            prediction: gold,
             tokens: { input: 100, output: 50, cache_read: 0, cache_write: 0 },
             attempts: [{ role: "assistant", content: "MOCK" }],
           };
         } else {
-          result = await this.llm.extract(transcript, strategy, model);
+          // Rate limit retry: if we get 429, wait and retry
+          let retries = 0;
+          while (true) {
+            try {
+              result = await this.llm.extract(transcript, strategy, model);
+              break;
+            } catch (err: any) {
+              if ((err.status === 429 || err.message?.includes("429")) && retries < 5) {
+                retries++;
+                const waitMs = Math.min(1000 * Math.pow(2, retries), 30000);
+                console.log(`⏳ Rate limited on ${caseId}, waiting ${waitMs}ms (retry ${retries}/5)`);
+                await new Promise(r => setTimeout(r, waitMs));
+              } else {
+                throw err;
+              }
+            }
+          }
         }
+
         const { prediction, tokens, attempts } = result;
         const { scores, aggregate_f1 } = this.evaluator.evaluate(prediction, gold);
         const hallucinations = this.evaluator.detectHallucinations(prediction, transcript);
-        const durationMs = Date.now() - startTime;
+        const durationMs = Date.now() - caseStart;
+
+        console.log(`✅ ${caseId} — F1: ${aggregate_f1.toFixed(3)}, hallucinations: ${hallucinations.length}`);
 
         await db.insert(evalCases).values({
           id: uuidv4(),
@@ -79,8 +117,9 @@ export class RunnerService {
           transcriptId: caseId,
           prediction,
           gold,
-          scores,
+          scores: { ...scores, aggregate_f1 },
           hallucinations,
+          schemaErrors: [],
           inputTokens: tokens.input,
           outputTokens: tokens.output,
           cacheReadTokens: tokens.cache_read,
@@ -88,14 +127,21 @@ export class RunnerService {
           durationMs,
         });
       } catch (error: any) {
-        console.error(`Error processing case ${caseId}:`, error);
+        console.error(`❌ Error processing case ${caseId}:`, error.message);
         await db.insert(evalCases).values({
           id: uuidv4(),
           runId,
           transcriptId: caseId,
+          prediction: null,
           gold,
+          scores: {},
+          hallucinations: [],
           schemaErrors: [error.message],
-          durationMs: Date.now() - startTime,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          durationMs: Date.now() - caseStart,
         });
       }
     }));
@@ -107,21 +153,27 @@ export class RunnerService {
       where: eq(evalCases.runId, runId),
     });
 
-    const totalF1 = cases.reduce((acc, c) => acc + (c.scores as any).aggregate_f1 || 0, 0);
-    const avgF1 = cases.length > 0 ? totalF1 / cases.length : 0;
+    const validCases = cases.filter(c => c.scores && typeof (c.scores as any).aggregate_f1 === 'number');
+    const totalF1 = validCases.reduce((acc, c) => acc + ((c.scores as any).aggregate_f1 || 0), 0);
+    const avgF1 = validCases.length > 0 ? totalF1 / validCases.length : 0;
     
-    const totalInput = cases.reduce((acc, c) => acc + c.inputTokens, 0);
-    const totalOutput = cases.reduce((acc, c) => acc + c.outputTokens, 0);
+    const totalInput = cases.reduce((acc, c) => acc + (c.inputTokens || 0), 0);
+    const totalOutput = cases.reduce((acc, c) => acc + (c.outputTokens || 0), 0);
+    const totalCacheRead = cases.reduce((acc, c) => acc + (c.cacheReadTokens || 0), 0);
     
-    // Simple cost estimation (Haiku prices)
-    const cost = (totalInput * 0.25 / 1000000) + (totalOutput * 1.25 / 1000000);
+    // Gemini Flash pricing (very cheap): ~$0.075/1M input, $0.30/1M output
+    const cost = (totalInput * 0.075 / 1_000_000) + (totalOutput * 0.30 / 1_000_000);
+
+    const totalDurationMs = Date.now() - startTime;
 
     await db.update(evalRuns).set({
       status: "completed",
       aggregateF1: avgF1,
       totalTokens: totalInput + totalOutput,
       totalCost: cost,
-      durationMs: 0, // Could compute from start
+      durationMs: totalDurationMs,
     }).where(eq(evalRuns.id, runId));
+
+    console.log(`\n🏁 Run ${runId} completed — Avg F1: ${avgF1.toFixed(3)}, Cost: $${cost.toFixed(6)}, Duration: ${(totalDurationMs/1000).toFixed(1)}s`);
   }
 }

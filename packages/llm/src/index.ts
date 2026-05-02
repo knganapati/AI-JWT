@@ -1,5 +1,6 @@
 import { GoogleGenerativeAI, SchemaType } from "@google/generative-ai";
-import { Extraction, ExtractionSchema, PromptStrategy } from "@test-evals/shared";
+import type { Extraction, PromptStrategy } from "@test-evals/shared";
+import { ExtractionSchema } from "@test-evals/shared";
 import { strategies } from "./strategies";
 
 export class LLMService {
